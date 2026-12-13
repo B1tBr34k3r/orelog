@@ -911,6 +911,159 @@ async function getFiatRates() {
   return cachedFiat
 }
 
+const cachedPayments = new Map()
+
+function cumulativeAtAtomic(samples, timestamp) {
+  if (!samples.length) return null
+  let previous = samples[0]
+  if (timestamp <= Date.parse(previous.recordedAt)) return BigInt(previous.cumulativeAtomic)
+  for (let index = 1; index < samples.length; index += 1) {
+    const current = samples[index]
+    const previousTime = Date.parse(previous.recordedAt)
+    const currentTime = Date.parse(current.recordedAt)
+    if (timestamp <= currentTime) {
+      const duration = BigInt(Math.max(1, currentTime - previousTime))
+      const elapsed = BigInt(Math.max(0, timestamp - previousTime))
+      const difference = BigInt(current.cumulativeAtomic) - BigInt(previous.cumulativeAtomic)
+      if (difference <= 0n) return BigInt(previous.cumulativeAtomic)
+      return BigInt(previous.cumulativeAtomic) + (difference * elapsed) / duration
+    }
+    previous = current
+  }
+  return BigInt(previous.cumulativeAtomic)
+}
+
+async function getPoolPayments(address) {
+  if (!address) return []
+  const now = Date.now()
+  const existing = cachedPayments.get(address)
+  if (existing && now - existing.fetchedAt < 5 * 60 * 1000) {
+    return existing.items
+  }
+  try {
+    const res = await fetch(`https://www.supportxmr.com/api/miner/${encodeURIComponent(address)}/payments`, {
+      signal: AbortSignal.timeout(8000),
+    })
+    if (res.ok) {
+      const raw = parseJson.parse(await res.text())
+      if (Array.isArray(raw)) {
+        const items = raw
+          .map((p) => {
+            const rawTs = Number(p?.ts || 0)
+            const timestampMs = rawTs > 1e12 ? rawTs : rawTs * 1000
+            return {
+              timestampMs,
+              paidAt: timestampMs > 0 ? new Date(timestampMs).toISOString() : null,
+              amountAtomic: toAtomic(p?.amount ?? 0),
+              feeAtomic: toAtomic(p?.fee ?? p?.txnFee ?? 0),
+              txnHash: String(p?.txnHash || p?.txid || p?.hash || ''),
+            }
+          })
+          .filter((p) => p.timestampMs > 0 && p.paidAt)
+          .sort((a, b) => a.timestampMs - b.timestampMs)
+        cachedPayments.set(address, { items, fetchedAt: now })
+        return items
+      }
+    }
+  } catch (err) {
+    console.warn('[payments] Unable to fetch pool payments:', err.message)
+  }
+  return existing?.items || []
+}
+
+async function buildWithdrawalsSummary(address, latest, now) {
+  const chronological = await getPoolPayments(address)
+  if (!chronological.length) {
+    return {
+      items: [],
+      sinceLastWithdrawal: null,
+      totalPaidAtomic: '0',
+      totalFeesAtomic: '0',
+    }
+  }
+
+  let totalPaid = 0n
+  let totalFees = 0n
+  const enriched = []
+
+  for (let i = 0; i < chronological.length; i += 1) {
+    const current = chronological[i]
+    totalPaid += BigInt(current.amountAtomic)
+    totalFees += BigInt(current.feeAtomic)
+
+    let prevPaidAt = null
+    let durationMs = null
+    let earnedBetweenAtomic = null
+    let earnedSource = null
+
+    if (i > 0) {
+      const prev = chronological[i - 1]
+      prevPaidAt = prev.paidAt
+      durationMs = Math.max(0, current.timestampMs - prev.timestampMs)
+      const rangeSamples = await store.snapshotsBetween(prev.timestampMs, current.timestampMs)
+      const firstAt = rangeSamples.length ? Date.parse(rangeSamples[0].recordedAt) : 0
+      const lastAt = rangeSamples.length ? Date.parse(rangeSamples[rangeSamples.length - 1].recordedAt) : 0
+      const isCovered =
+        rangeSamples.length >= 2 &&
+        prev.timestampMs >= firstAt - 60 * 60 * 1000 &&
+        current.timestampMs <= lastAt + 60 * 60 * 1000
+
+      if (isCovered) {
+        const start = cumulativeAtAtomic(rangeSamples, prev.timestampMs)
+        const end = cumulativeAtAtomic(rangeSamples, current.timestampMs)
+        earnedBetweenAtomic = start !== null && end !== null && end >= start ? (end - start).toString() : '0'
+        earnedSource = 'snapshots'
+      } else {
+        earnedBetweenAtomic = (BigInt(current.amountAtomic) + BigInt(current.feeAtomic)).toString()
+        earnedSource = 'payout'
+      }
+    }
+
+    enriched.push({
+      paidAt: current.paidAt,
+      amountAtomic: current.amountAtomic,
+      feeAtomic: current.feeAtomic,
+      txnHash: current.txnHash,
+      prevPaidAt,
+      durationMs,
+      earnedBetweenAtomic,
+      earnedSource,
+    })
+  }
+
+  const last = chronological[chronological.length - 1]
+  const sinceSamples = await store.snapshotsBetween(last.timestampMs, now)
+  const firstSinceAt = sinceSamples.length ? Date.parse(sinceSamples[0].recordedAt) : 0
+  const lastSinceAt = sinceSamples.length ? Date.parse(sinceSamples[sinceSamples.length - 1].recordedAt) : 0
+  const sinceCovered =
+    sinceSamples.length >= 2 &&
+    last.timestampMs >= firstSinceAt - 60 * 60 * 1000 &&
+    now <= lastSinceAt + 60 * 60 * 1000
+
+  let sinceEarnedAtomic = latest?.pendingAtomic || '0'
+  let sinceSource = 'pending'
+  if (sinceCovered) {
+    const start = cumulativeAtAtomic(sinceSamples, last.timestampMs)
+    const end = cumulativeAtAtomic(sinceSamples, now)
+    if (start !== null && end !== null && end >= start) {
+      sinceEarnedAtomic = (end - start).toString()
+      sinceSource = 'snapshots'
+    }
+  }
+
+  return {
+    items: enriched.reverse(),
+    sinceLastWithdrawal: {
+      sinceAt: last.paidAt,
+      durationMs: Math.max(0, now - last.timestampMs),
+      earnedAtomic: sinceEarnedAtomic,
+      earnedSource: sinceSource,
+    },
+    totalPaidAtomic: totalPaid.toString(),
+    totalFeesAtomic: totalFees.toString(),
+  }
+}
+
 app.get('/healthz', (_request, response) => response.json({ ok: true }))
 
 app.get('/api/data', async (request, response) => {
@@ -927,6 +1080,7 @@ app.get('/api/data', async (request, response) => {
       store.recentDays(),
       getFiatRates(),
     ])
+    const payments = await buildWithdrawalsSummary(settings?.address, latest, now)
     
     const duration = to - from
     if (duration > 24 * 60 * 60 * 1000) {
@@ -958,6 +1112,7 @@ app.get('/api/data', async (request, response) => {
       workers: state.workers || [],
       workerSnapshots,
       days,
+      payments,
       fiat,
       collector: state,
       totalHashrate: state.totalHashrate || 0,

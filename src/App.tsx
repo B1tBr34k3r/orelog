@@ -66,6 +66,29 @@ type FiatRates = {
   inr: number
 }
 
+type PaymentItem = {
+  paidAt: string
+  amountAtomic: string
+  feeAtomic: string
+  txnHash: string
+  prevPaidAt: string | null
+  durationMs: number | null
+  earnedBetweenAtomic: string | null
+  earnedSource: 'snapshots' | 'payout' | null
+}
+
+type PaymentsSummary = {
+  items: PaymentItem[]
+  sinceLastWithdrawal: {
+    sinceAt: string
+    durationMs: number
+    earnedAtomic: string
+    earnedSource: 'snapshots' | 'pending'
+  } | null
+  totalPaidAtomic: string
+  totalFeesAtomic: string
+}
+
 type DashboardData = {
   settings: { address: string; timeZone: string } | null
   latest: Snapshot | null
@@ -73,6 +96,7 @@ type DashboardData = {
   workers?: ActiveWorker[]
   totalHashrate?: number
   days: DailyRecord[]
+  payments?: PaymentsSummary
   fiat?: FiatRates | null
   collector: { lastPollAt: string | null; lastError: string | null; isPolling: boolean; totalHashrate?: number }
   savedWallets?: string[]
@@ -963,6 +987,138 @@ function App() {
           </aside>
         </section>
 
+        <section className="withdrawals-panel">
+          <div className="section-heading lower-heading">
+            <div>
+              <p className="eyebrow">POOL PAYOUT LEDGER <span>·</span> SUPPORTXMR</p>
+              <h2>Withdrawals &amp; pool fees</h2>
+            </div>
+            <div className="worker-header-tags">
+              {data?.payments && (
+                <>
+                  <span className="total-hashrate-pill online">
+                    <Wallet size={11} />
+                    <span className="pill-label">TOTAL WITHDRAWN</span>
+                    <strong>{formatXmr(data.payments.totalPaidAtomic, 6)} XMR</strong>
+                  </span>
+                  <span className="total-hashrate-pill idle">
+                    <span className="pill-label">FEES DEDUCTED</span>
+                    <strong>{formatXmr(data.payments.totalFeesAtomic, 6)} XMR</strong>
+                  </span>
+                  <span className="timezone-tag">
+                    {data.payments.items.length} {data.payments.items.length === 1 ? 'PAYOUT' : 'PAYOUTS'}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {data?.payments?.sinceLastWithdrawal && (
+            <div className="since-withdrawal-bar">
+              <div className="since-withdrawal-left">
+                <span className="since-dot" />
+                <div>
+                  <span className="since-label">EARNED SINCE LAST WITHDRAWAL</span>
+                  <small className="since-sub">
+                    {formatShortDate(data.payments.sinceLastWithdrawal.sinceAt, timeZone)} → Now · {formatDuration(data.payments.sinceLastWithdrawal.durationMs)}
+                  </small>
+                </div>
+              </div>
+              <div className="since-withdrawal-right">
+                <strong>{formatXmr(data.payments.sinceLastWithdrawal.earnedAtomic)} <small>XMR</small></strong>
+                {data?.fiat && (
+                  <small className="daily-fiat-sub">
+                    ≈ {formatFiat(data.payments.sinceLastWithdrawal.earnedAtomic, data.fiat, fiatPref)}
+                  </small>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="daily-table-wrap">
+            <table className="daily-table withdrawals-table">
+              <thead>
+                <tr>
+                  <th>WITHDRAWAL DATE</th>
+                  <th>AMOUNT SENT</th>
+                  <th>POOL FEE DEDUCTED</th>
+                  <th>EARNED BETWEEN WITHDRAWALS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data?.payments?.items || []).map((p) => {
+                  const hasFee = BigInt(p.feeAtomic || '0') > 0n
+                  return (
+                    <tr key={`${p.paidAt}-${p.txnHash}`}>
+                      <td>
+                        <span className="day-date">{formatWithdrawalDate(p.paidAt, timeZone)}</span>
+                        {p.txnHash ? (
+                          <a
+                            className="tx-hash-link"
+                            href={`https://xmrchain.net/tx/${p.txnHash}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            title={`View transaction ${p.txnHash}`}
+                          >
+                            {p.txnHash.slice(0, 10)}…{p.txnHash.slice(-6)} <ArrowUpRight size={11} />
+                          </a>
+                        ) : (
+                          <small>Pool payout</small>
+                        )}
+                      </td>
+                      <td className="daily-amount">
+                        <div>{formatXmr(p.amountAtomic)} <small>XMR</small></div>
+                        {data?.fiat && (
+                          <small className="daily-fiat-sub">
+                            ≈ {formatFiat(p.amountAtomic, data.fiat, fiatPref)}
+                          </small>
+                        )}
+                      </td>
+                      <td className="daily-amount">
+                        <div className={hasFee ? 'fee-deducted-val' : 'fee-zero-val'}>
+                          {formatXmr(p.feeAtomic)} <small>XMR</small>
+                        </div>
+                        <small className="fee-note-sub">
+                          {hasFee
+                            ? (data?.fiat ? `≈ ${formatFiat(p.feeAtomic, data.fiat, fiatPref)}` : 'Deducted by pool')
+                            : 'Pool-covered / 0 tx fee'}
+                        </small>
+                      </td>
+                      <td className="daily-amount">
+                        {p.earnedBetweenAtomic !== null && p.prevPaidAt ? (
+                          <>
+                            <div className="earned-between-val">
+                              {formatXmr(p.earnedBetweenAtomic)} <small>XMR</small>
+                            </div>
+                            <small className="daily-fiat-sub">
+                              {formatShortDate(p.prevPaidAt, timeZone)} → {formatShortDate(p.paidAt, timeZone)}
+                              {p.durationMs !== null ? ` (${formatDuration(p.durationMs)})` : ''}
+                              {data?.fiat ? ` · ≈ ${formatFiat(p.earnedBetweenAtomic, data.fiat, fiatPref)}` : ''}
+                            </small>
+                            <span className={`earned-source-tag ${p.earnedSource === 'snapshots' ? 'tracked' : 'payout'}`}>
+                              {p.earnedSource === 'snapshots' ? 'TRACKED' : 'EST. PAYOUT'}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="initial-payout-note">First recorded withdrawal</span>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+            {(!data?.payments?.items || data.payments.items.length === 0) && (
+              <div className="table-empty">
+                No pool withdrawals recorded yet for this address. Payouts will appear here once SupportXMR sends XMR to your wallet.
+              </div>
+            )}
+          </div>
+          <p className="table-note">
+            <ShieldCheck size={14} /> Withdrawal dates, amounts, and pool tx fees are fetched directly from SupportXMR. Earnings between withdrawals use exact OreLog snapshots when available.
+          </p>
+        </section>
+
         <footer className="app-footer"><span>SUPPORTXMR EARNINGS MONITOR</span><span>POOL VALUES REFRESH ON A 60-SECOND CADENCE</span><span>LAST RESPONSE {formattedLatest}</span></footer>
       </main>
 
@@ -1203,6 +1359,35 @@ function formatAge(seconds: number) {
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m`
   if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
   return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`
+}
+
+function formatDuration(ms: number) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000))
+  const days = Math.floor(totalSec / 86400)
+  const hours = Math.floor((totalSec % 86400) / 3600)
+  const mins = Math.floor((totalSec % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h`
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m`
+}
+
+function formatWithdrawalDate(iso: string, timeZone: string) {
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone,
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(iso))
+}
+
+function formatShortDate(iso: string, timeZone: string) {
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone,
+    month: 'short',
+    day: '2-digit',
+  }).format(new Date(iso))
 }
 
 export default App
