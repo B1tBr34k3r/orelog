@@ -24,6 +24,7 @@ import './App.css'
 const EarningsChart = lazy(() => import('./EarningsChart'))
 const DailyBarChart = lazy(() => import('./DailyBarChart'))
 const MonthlyBarChart = lazy(() => import('./MonthlyBarChart'))
+const YearlyBarChart = lazy(() => import('./YearlyBarChart'))
 
 type Snapshot = {
   recordedAt: string
@@ -57,6 +58,17 @@ type MonthRecord = {
   earned: number
   earnedAtomic: string
   daysCount: number
+  sampleCount: number
+  isCurrent: boolean
+}
+
+type YearRecord = {
+  yearKey: string
+  label: string
+  earned: number
+  earnedAtomic: string
+  daysCount: number
+  monthsCount: number
   sampleCount: number
   isCurrent: boolean
 }
@@ -103,7 +115,7 @@ type DashboardData = {
   serverTime: string
 }
 
-type WindowChoice = 'hour' | 'day' | 'today' | 'month' | 'custom'
+type WindowChoice = 'hour' | 'day' | 'today' | 'month' | 'year' | 'custom'
 type FiatPref = 'both' | 'usd' | 'inr'
 
 const atomicScale = 1_000_000_000_000n
@@ -195,6 +207,11 @@ function zonedMonthStart(dayKey: string, timeZone: string) {
   return zonedMidnight(monthDayKey, timeZone)
 }
 
+function zonedYearStart(dayKey: string, timeZone: string) {
+  const [year] = dayKey.split('-').map(Number)
+  return zonedMidnight(`${year}-01-01`, timeZone)
+}
+
 function localInput(timestamp: number) {
   const date = new Date(timestamp - new Date(timestamp).getTimezoneOffset() * 60_000)
   return date.toISOString().slice(0, 16)
@@ -249,8 +266,9 @@ function App() {
   const [customFrom, setCustomFrom] = useState(() => localInput(appStartedAt - 60 * 60 * 1000))
   const [customTo, setCustomTo] = useState(() => localInput(appStartedAt))
   const [fiatPref, setFiatPref] = useState<FiatPref>(() => (localStorage.getItem('orelog_fiat_pref') as FiatPref) || 'both')
-  const [historyView, setHistoryView] = useState<'daily' | 'monthly'>('daily')
+  const [historyView, setHistoryView] = useState<'daily' | 'monthly' | 'yearly'>('daily')
   const [selectedMonth, setSelectedMonth] = useState<string>('all')
+  const [selectedYear, setSelectedYear] = useState<string>('all')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [walletModalOpen, setWalletModalOpen] = useState(false)
   const [newWalletInput, setNewWalletInput] = useState('')
@@ -359,6 +377,7 @@ function App() {
     if (choice === 'hour') return { from: end - 60 * 60 * 1000, to: end }
     if (choice === 'today') return { from: zonedMidnight(localDayKey(end, timeZone), timeZone), to: end }
     if (choice === 'month') return { from: zonedMonthStart(localDayKey(end, timeZone), timeZone), to: end }
+    if (choice === 'year') return { from: zonedYearStart(localDayKey(end, timeZone), timeZone), to: end }
     if (choice === 'custom') {
       const from = Date.parse(customFrom) || end - 60 * 60 * 1000
       const to = Math.min(Date.parse(customTo) || end, end)
@@ -400,6 +419,14 @@ function App() {
       .reduce((acc, day) => acc + BigInt(day.earnedAtomic || '0'), 0n)
   }, [data?.days, currentMonthKey])
 
+  const currentYearKey = dayKey.slice(0, 4) // "YYYY"
+  const thisYearEarned = useMemo(() => {
+    if (!data?.days?.length) return 0n
+    return data.days
+      .filter((day) => day.dayKey.startsWith(currentYearKey))
+      .reduce((acc, day) => acc + BigInt(day.earnedAtomic || '0'), 0n)
+  }, [data?.days, currentYearKey])
+
   const monthlyRecords = useMemo<MonthRecord[]>(() => {
     if (!data?.days?.length) return []
     const map = new Map<string, { earnedAtomic: bigint; sampleCount: number; daysCount: number }>()
@@ -434,11 +461,51 @@ function App() {
     return result.sort((a, b) => b.monthKey.localeCompare(a.monthKey))
   }, [data?.days, currentMonthKey])
 
+  const yearlyRecords = useMemo<YearRecord[]>(() => {
+    if (!data?.days?.length) return []
+    const map = new Map<string, { earnedAtomic: bigint; sampleCount: number; daysCount: number; months: Set<string> }>()
+
+    for (const day of data.days) {
+      const yKey = day.dayKey.slice(0, 4)
+      const mKey = day.dayKey.slice(0, 7)
+      const existing = map.get(yKey) || { earnedAtomic: 0n, sampleCount: 0, daysCount: 0, months: new Set<string>() }
+      existing.earnedAtomic += BigInt(day.earnedAtomic || '0')
+      existing.sampleCount += day.sampleCount || 0
+      existing.daysCount += 1
+      existing.months.add(mKey)
+      map.set(yKey, existing)
+    }
+
+    const result: YearRecord[] = []
+    for (const [yKey, val] of map.entries()) {
+      result.push({
+        yearKey: yKey,
+        label: yKey,
+        earnedAtomic: val.earnedAtomic.toString(),
+        earned: Number(val.earnedAtomic) / Number(atomicScale),
+        daysCount: val.daysCount,
+        monthsCount: val.months.size,
+        sampleCount: val.sampleCount,
+        isCurrent: yKey === currentYearKey,
+      })
+    }
+
+    return result.sort((a, b) => b.yearKey.localeCompare(a.yearKey))
+  }, [data?.days, currentYearKey])
+
+  const filteredMonthlyRecords = useMemo(() => {
+    if (selectedYear === 'all') return monthlyRecords
+    return monthlyRecords.filter((m) => m.monthKey.startsWith(selectedYear))
+  }, [monthlyRecords, selectedYear])
+
   const filteredDays = useMemo(() => {
     if (!data?.days?.length) return []
-    if (selectedMonth === 'all') return data.days
-    return data.days.filter((d) => d.dayKey.startsWith(selectedMonth))
-  }, [data?.days, selectedMonth])
+    return data.days.filter((d) => {
+      if (selectedMonth !== 'all') return d.dayKey.startsWith(selectedMonth)
+      if (selectedYear !== 'all') return d.dayKey.startsWith(selectedYear)
+      return true
+    })
+  }, [data?.days, selectedMonth, selectedYear])
 
   const hourlyRate = windowRange.to > windowRange.from
     ? Number(intervalEarned) / Number(atomicScale) / ((windowRange.to - windowRange.from) / 3_600_000)
@@ -557,6 +624,8 @@ function App() {
       ? 'Today'
       : choice === 'month'
       ? `This month (${currentMonthName})`
+      : choice === 'year'
+      ? `This year (${currentYearKey})`
       : 'Selected interval'
 
   const formattedLatest = data?.latest
@@ -708,6 +777,7 @@ function App() {
                 <button className={choice === 'day' ? 'selected' : ''} onClick={() => chooseWindow('day')}>24H</button>
                 <button className={choice === 'today' ? 'selected' : ''} onClick={() => chooseWindow('today')}>TODAY</button>
                 <button className={choice === 'month' ? 'selected' : ''} onClick={() => chooseWindow('month')}>MONTH</button>
+                <button className={choice === 'year' ? 'selected' : ''} onClick={() => chooseWindow('year')}>YEAR</button>
                 <button className={choice === 'custom' ? 'selected' : ''} onClick={() => chooseWindow('custom')}><CalendarDays size={14} /><span>CUSTOM</span></button>
               </div>
             </div>
@@ -735,6 +805,14 @@ function App() {
               unit="XMR"
               icon={<CalendarRange size={16} />}
               accent="purple"
+            />
+            <Metric
+              label={`THIS YEAR · ${currentYearKey}`}
+              value={formatXmr(thisYearEarned)}
+              fiatValue={formatFiat(thisYearEarned, data?.fiat, fiatPref)}
+              unit="XMR"
+              icon={<CalendarDays size={16} />}
+              accent="mint"
             />
             <Metric
               label="PENDING BALANCE"
@@ -828,10 +906,31 @@ function App() {
             <div className="section-heading lower-heading">
               <div>
                 <p className="eyebrow">HISTORICAL LEDGER <span>·</span> {timeZone}</p>
-                <h2>{historyView === 'daily' ? 'Daily earnings' : 'Monthly earnings'}</h2>
+                <h2>{historyView === 'daily' ? 'Daily earnings' : historyView === 'monthly' ? 'Monthly earnings' : 'Yearly earnings'}</h2>
               </div>
               <div className="ledger-heading-actions">
-                {historyView === 'daily' && monthlyRecords.length > 0 && (
+                {historyView !== 'yearly' && yearlyRecords.length > 0 && (
+                  <div className="month-select-wrap">
+                    <CalendarDays size={13} />
+                    <select
+                      value={selectedYear}
+                      onChange={(e) => {
+                        setSelectedYear(e.target.value)
+                        setSelectedMonth('all')
+                      }}
+                      className="month-dropdown"
+                      aria-label="Filter ledger year"
+                    >
+                      <option value="all">ALL YEARS ({yearlyRecords.length}Y)</option>
+                      {yearlyRecords.map((y) => (
+                        <option key={y.yearKey} value={y.yearKey}>
+                          {y.yearKey} ({y.daysCount}D)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {historyView === 'daily' && filteredMonthlyRecords.length > 0 && (
                   <div className="month-select-wrap">
                     <CalendarRange size={13} />
                     <select
@@ -840,8 +939,8 @@ function App() {
                       className="month-dropdown"
                       aria-label="Filter ledger month"
                     >
-                      <option value="all">ALL MONTHS ({data?.days?.length || 0}D)</option>
-                      {monthlyRecords.map((m) => (
+                      <option value="all">ALL MONTHS ({filteredDays.length}D)</option>
+                      {filteredMonthlyRecords.map((m) => (
                         <option key={m.monthKey} value={m.monthKey}>
                           {m.fullMonth.toUpperCase()} ({m.daysCount}D)
                         </option>
@@ -867,6 +966,15 @@ function App() {
                     onClick={() => setHistoryView('monthly')}
                   >
                     Monthly
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={historyView === 'yearly'}
+                    className={`view-toggle-btn ${historyView === 'yearly' ? 'active' : ''}`}
+                    onClick={() => setHistoryView('yearly')}
+                  >
+                    Yearly
                   </button>
                 </div>
               </div>
@@ -903,23 +1011,23 @@ function App() {
                   </table>
                   {!filteredDays.length && (
                     <div className="table-empty">
-                      {selectedMonth !== 'all' ? `No daily records found for ${selectedMonth}.` : 'The daily log begins with your first pool snapshot.'}
+                      {selectedMonth !== 'all' ? `No daily records found for ${selectedMonth}.` : selectedYear !== 'all' ? `No daily records found for ${selectedYear}.` : 'The daily log begins with your first pool snapshot.'}
                     </div>
                   )}
                 </div>
                 <p className="table-note"><ShieldCheck size={14} /> Daily totals are based on pool balance changes recorded during active monitoring.</p>
               </>
-            ) : (
+            ) : historyView === 'monthly' ? (
               <>
-                {monthlyRecords.length > 0 && (
+                {filteredMonthlyRecords.length > 0 && (
                   <Suspense fallback={null}>
-                    <MonthlyBarChart months={monthlyRecords} fiat={data?.fiat} fiatPref={fiatPref} />
+                    <MonthlyBarChart months={filteredMonthlyRecords} fiat={data?.fiat} fiatPref={fiatPref} />
                   </Suspense>
                 )}
                 <div className="daily-table-wrap">
                   <table className="daily-table">
                     <thead><tr><th>MONTH</th><th>TOTAL EARNED</th><th>DAILY AVG</th><th>DAYS MONITORED</th><th>ACTIONS</th></tr></thead>
-                    <tbody>{monthlyRecords.map((m) => {
+                    <tbody>{filteredMonthlyRecords.map((m) => {
                       const avgDailyAtomic = m.daysCount > 0 ? (BigInt(m.earnedAtomic) / BigInt(m.daysCount)).toString() : '0'
                       return (
                         <tr key={m.monthKey}>
@@ -955,6 +1063,7 @@ function App() {
                               className="month-jump-btn"
                               title={`View daily records for ${m.fullMonth}`}
                               onClick={() => {
+                                setSelectedYear(m.monthKey.slice(0, 4))
                                 setSelectedMonth(m.monthKey)
                                 setHistoryView('daily')
                               }}
@@ -966,9 +1075,73 @@ function App() {
                       )
                     })}</tbody>
                   </table>
-                  {!monthlyRecords.length && <div className="table-empty">Monthly records will appear as daily logs are recorded.</div>}
+                  {!filteredMonthlyRecords.length && <div className="table-empty">Monthly records will appear as daily logs are recorded.</div>}
                 </div>
                 <p className="table-note"><ShieldCheck size={14} /> Monthly metrics aggregate all verified daily snapshots for each calendar month.</p>
+              </>
+            ) : (
+              <>
+                {yearlyRecords.length > 0 && (
+                  <Suspense fallback={null}>
+                    <YearlyBarChart years={yearlyRecords} fiat={data?.fiat} fiatPref={fiatPref} />
+                  </Suspense>
+                )}
+                <div className="daily-table-wrap">
+                  <table className="daily-table">
+                    <thead><tr><th>YEAR</th><th>TOTAL EARNED</th><th>DAILY AVG</th><th>COVERAGE</th><th>ACTIONS</th></tr></thead>
+                    <tbody>{yearlyRecords.map((y) => {
+                      const avgDailyAtomic = y.daysCount > 0 ? (BigInt(y.earnedAtomic) / BigInt(y.daysCount)).toString() : '0'
+                      return (
+                        <tr key={y.yearKey}>
+                          <td>
+                            <span className="day-date">{y.yearKey}</span>
+                            <small>{y.sampleCount.toLocaleString()} samples</small>
+                          </td>
+                          <td className="daily-amount">
+                            <div>{formatXmr(y.earnedAtomic)} <small>XMR</small></div>
+                            {data?.fiat && (
+                              <small className="daily-fiat-sub">
+                                ≈ {formatFiat(y.earnedAtomic, data.fiat, fiatPref)}
+                              </small>
+                            )}
+                          </td>
+                          <td className="daily-amount">
+                            <div>{formatXmr(avgDailyAtomic, 6)} <small>XMR/day</small></div>
+                            {data?.fiat && (
+                              <small className="daily-fiat-sub">
+                                ≈ {formatFiat(avgDailyAtomic, data.fiat, fiatPref)}/day
+                              </small>
+                            )}
+                          </td>
+                          <td>
+                            <span className={`record-status ${y.isCurrent ? 'recording' : 'finalized'}`}>
+                              <span />
+                              {y.isCurrent
+                                ? `${y.monthsCount}mo · ${y.daysCount}d (In progress)`
+                                : `${y.monthsCount}mo · ${y.daysCount} days recorded`}
+                            </span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="month-jump-btn"
+                              title={`View monthly records for ${y.yearKey}`}
+                              onClick={() => {
+                                setSelectedYear(y.yearKey)
+                                setSelectedMonth('all')
+                                setHistoryView('monthly')
+                              }}
+                            >
+                              Monthly log →
+                            </button>
+                          </td>
+                        </tr>
+                      )
+                    })}</tbody>
+                  </table>
+                  {!yearlyRecords.length && <div className="table-empty">Yearly records will appear as daily logs are recorded.</div>}
+                </div>
+                <p className="table-note"><ShieldCheck size={14} /> Yearly metrics aggregate all verified daily snapshots across each calendar year.</p>
               </>
             )}
           </div>
