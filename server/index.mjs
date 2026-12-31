@@ -1,7 +1,7 @@
 import express from 'express'
 import { Pool } from 'pg'
 import JSONbig from 'json-bigint'
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
 import { appendFile, copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,8 +21,111 @@ import readline from 'node:readline'
 
 const auditLogPath = path.join(path.dirname(dataPath), 'jsonl', 'audit.jsonl')
 const auditPrevPath = path.join(path.dirname(dataPath), 'jsonl', 'audit.prev.jsonl')
+const authFilePath = path.join(path.dirname(dataPath), 'jsonl', 'auth.json')
 const maxAuditBytes = 2 * 1024 * 1024 // 2 MB cap per file (4 MB max total on disk)
 let auditWriteCount = 0
+
+const authSessions = new Map() // token -> expiresAt (capped at 100 entries)
+const authFailures = new Map() // ip -> { count, resetAt } (capped at 1000 entries)
+let cachedAuthConfig = null
+
+async function getAuthConfig() {
+  if (cachedAuthConfig) return cachedAuthConfig
+  try {
+    const raw = JSON.parse(await readFile(authFilePath, 'utf8'))
+    if (raw && typeof raw.salt === 'string' && typeof raw.hash === 'string') {
+      cachedAuthConfig = raw
+      return cachedAuthConfig
+    }
+  } catch {}
+  return null
+}
+
+function verifyPasswordHash(password, authConfig) {
+  if (!password || !authConfig?.salt || !authConfig?.hash) return false
+  try {
+    const derived = scryptSync(String(password), authConfig.salt, 64)
+    const expected = Buffer.from(authConfig.hash, 'hex')
+    return derived.length === expected.length && timingSafeEqual(derived, expected)
+  } catch {
+    return false
+  }
+}
+
+function checkRateLimit(ip) {
+  const now = Date.now()
+  const entry = authFailures.get(ip)
+  if (!entry) return { limited: false }
+  if (now > entry.resetAt) {
+    authFailures.delete(ip)
+    return { limited: false }
+  }
+  return { limited: entry.count >= 5, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) }
+}
+
+function recordAuthFailure(ip) {
+  const now = Date.now()
+  if (authFailures.size >= 1000) {
+    const oldestKey = authFailures.keys().next().value
+    if (oldestKey) authFailures.delete(oldestKey)
+  }
+  const entry = authFailures.get(ip)
+  if (!entry || now > entry.resetAt) {
+    authFailures.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 })
+  } else {
+    entry.count += 1
+  }
+}
+
+function issueSessionToken() {
+  const now = Date.now()
+  for (const [k, exp] of authSessions.entries()) {
+    if (exp < now) authSessions.delete(k)
+  }
+  if (authSessions.size >= 100) {
+    const oldest = authSessions.keys().next().value
+    if (oldest) authSessions.delete(oldest)
+  }
+  const token = randomBytes(32).toString('hex')
+  const expiresAt = now + 7 * 24 * 60 * 60 * 1000
+  authSessions.set(token, expiresAt)
+  return { token, expiresAt }
+}
+
+function isTokenValid(token) {
+  if (!token || typeof token !== 'string') return false
+  const exp = authSessions.get(token)
+  if (!exp) return false
+  if (Date.now() > exp) {
+    authSessions.delete(token)
+    return false
+  }
+  return true
+}
+
+async function requireAdmin(request, response, next) {
+  const authConfig = await getAuthConfig()
+  if (!authConfig) return next()
+
+  const ip = clientIpFromRequest(request)
+  const rate = checkRateLimit(ip)
+  if (rate.limited) {
+    await writeAuditLog(request, 429, { action: 'rate_limited', retryAfterSec: rate.retryAfterSec })
+    return response.status(429).json({ error: `Too many failed attempts. Try again in ${rate.retryAfterSec}s.` })
+  }
+
+  const token = String(request.headers['x-orelog-key'] || request.query.key || '')
+  if (isTokenValid(token)) return next()
+
+  const passwordHeader = request.headers['x-orelog-password']
+  if (typeof passwordHeader === 'string' && verifyPasswordHash(passwordHeader, authConfig)) {
+    return next()
+  }
+
+  recordAuthFailure(ip)
+  await writeAuditLog(request, 401, { action: 'blocked_unauthenticated' })
+  return response.status(401).json({ error: 'Admin password required' })
+}
 
 function clientIpFromRequest(request) {
   const fwd = request.headers['x-forwarded-for']
@@ -387,6 +490,9 @@ class JsonlStore {
   async deleteData(from, to, dayKey, isAll) {
     const dir = this.getWalletDir()
     if (isAll) {
+      if (this.memory.days.length > 0) {
+        await writeFile(path.join(dir, 'days.pre-delete.json'), JSON.stringify(this.memory.days)).catch(() => {})
+      }
       this.memory.snapshots = []
       this.memory.workerSnapshots = []
       this.memory.days = []
@@ -1149,6 +1255,44 @@ async function buildWithdrawalsSummary(address, latest, now) {
 
 app.get('/healthz', (_request, response) => response.json({ ok: true }))
 
+app.get('/api/auth/status', async (request, response) => {
+  const authConfig = await getAuthConfig()
+  const token = String(request.headers['x-orelog-key'] || '')
+  response.json({
+    protected: Boolean(authConfig),
+    unlocked: !authConfig || isTokenValid(token),
+  })
+})
+
+app.post('/api/auth/unlock', async (request, response) => {
+  const authConfig = await getAuthConfig()
+  if (!authConfig) {
+    return response.json({ ok: true, token: '', expiresAt: 0 })
+  }
+  const ip = clientIpFromRequest(request)
+  const rate = checkRateLimit(ip)
+  if (rate.limited) {
+    await writeAuditLog(request, 429, { action: 'unlock_rate_limited', retryAfterSec: rate.retryAfterSec })
+    return response.status(429).json({ error: `Too many failed attempts. Try again in ${rate.retryAfterSec}s.` })
+  }
+  const password = String(request.body?.password || '')
+  if (!verifyPasswordHash(password, authConfig)) {
+    recordAuthFailure(ip)
+    await writeAuditLog(request, 401, { action: 'unlock_failed' })
+    return response.status(401).json({ error: 'Invalid admin password' })
+  }
+  authFailures.delete(ip)
+  const { token, expiresAt } = issueSessionToken()
+  await writeAuditLog(request, 200, { action: 'unlock_success' })
+  return response.json({ ok: true, token, expiresAt })
+})
+
+app.post('/api/auth/logout', async (request, response) => {
+  const token = String(request.headers['x-orelog-key'] || '')
+  if (token) authSessions.delete(token)
+  response.json({ ok: true })
+})
+
 app.get('/api/data', async (request, response) => {
   try {
     const now = Date.now()
@@ -1188,6 +1332,8 @@ app.get('/api/data', async (request, response) => {
       workerSnapshots = downsample(workerSnapshots)
     }
 
+    const authConfig = await getAuthConfig()
+    const token = String(request.headers['x-orelog-key'] || '')
     response.json({
       settings,
       latest,
@@ -1200,6 +1346,8 @@ app.get('/api/data', async (request, response) => {
       collector: state,
       totalHashrate: state.totalHashrate || 0,
       savedWallets: store.getSavedWallets ? store.getSavedWallets() : [],
+      authProtected: Boolean(authConfig),
+      authUnlocked: !authConfig || isTokenValid(token),
       serverTime: new Date(now).toISOString()
     })
   } catch (error) {
@@ -1207,7 +1355,7 @@ app.get('/api/data', async (request, response) => {
   }
 })
 
-app.put('/api/settings', async (request, response) => {
+app.put('/api/settings', requireAdmin, async (request, response) => {
   try {
     const address = String(request.body?.address || '').trim()
     const timeZone = String(request.body?.timeZone || 'UTC')
@@ -1240,7 +1388,7 @@ app.put('/api/settings', async (request, response) => {
   }
 })
 
-app.get('/api/export', async (request, response) => {
+app.get('/api/export', requireAdmin, async (request, response) => {
   try {
     const scope = String(request.query.scope || 'all')
     const date = request.query.date ? String(request.query.date) : null
@@ -1273,7 +1421,7 @@ app.get('/api/export', async (request, response) => {
   }
 })
 
-app.get('/api/audit', async (_request, response) => {
+app.get('/api/audit', requireAdmin, async (_request, response) => {
   try {
     const items = await readAuditLogs(100)
     response.json({ items })
@@ -1282,7 +1430,7 @@ app.get('/api/audit', async (_request, response) => {
   }
 })
 
-app.delete('/api/data', async (request, response) => {
+app.delete('/api/data', requireAdmin, async (request, response) => {
   try {
     if (request.headers['x-orelog-confirm'] !== '1') {
       await writeAuditLog(request, 403, {
@@ -1292,7 +1440,15 @@ app.delete('/api/data', async (request, response) => {
       })
       return response.status(403).json({ error: 'Missing confirmation header' })
     }
-    const { scope, date } = request.body || {}
+    const { scope, date, confirmText } = request.body || {}
+    if (scope === 'all' && confirmText !== 'DELETE ALL') {
+      await writeAuditLog(request, 400, {
+        action: 'blocked_delete',
+        reason: 'missing_delete_all_phrase',
+        scope,
+      })
+      return response.status(400).json({ error: 'Type DELETE ALL to confirm wiping all history' })
+    }
     const settings = await store.getSettings()
     const tz = settings?.timeZone || 'UTC'
 

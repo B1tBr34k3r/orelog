@@ -112,6 +112,8 @@ type DashboardData = {
   fiat?: FiatRates | null
   collector: { lastPollAt: string | null; lastError: string | null; isPolling: boolean; totalHashrate?: number }
   savedWallets?: string[]
+  authProtected?: boolean
+  authUnlocked?: boolean
   serverTime: string
 }
 
@@ -244,17 +246,21 @@ function intervalAmount(samples: Snapshot[], from: number, to: number) {
 }
 
 async function requestJson<T>(url: string, options: RequestInit = {}, accessKey = ''): Promise<T> {
+  const adminKey = localStorage.getItem('orelog_admin_key') || ''
   const response = await fetch(url, {
     ...options,
     headers: {
       'Content-Type': 'application/json',
       ...(accessKey ? { 'X-Dashboard-Key': accessKey } : {}),
+      ...(adminKey ? { 'X-Orelog-Key': adminKey } : {}),
       ...options.headers,
     },
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
-    throw new Error(body?.error || (response.status === 401 ? 'Enter the dashboard password to continue.' : `Request failed (${response.status})`))
+    const err = new Error(body?.error || (response.status === 401 ? 'Enter the admin password to continue.' : `Request failed (${response.status})`)) as Error & { status?: number }
+    err.status = response.status
+    throw err
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -287,14 +293,56 @@ function App() {
   const [deleteScope, setDeleteScope] = useState<'today' | 'date' | 'all'>('today')
   const [deleteDateInput, setDeleteDateInput] = useState(() => new Date().toISOString().slice(0, 10))
   const [deleting, setDeleting] = useState(false)
+  const [adminToken, setAdminToken] = useState(() => localStorage.getItem('orelog_admin_key') || '')
+  const [unlockModalOpen, setUnlockModalOpen] = useState(false)
+  const [passwordInput, setPasswordInput] = useState('')
+  const [unlocking, setUnlocking] = useState(false)
+  const [unlockError, setUnlockError] = useState('')
+
+  const handleUnlock = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setUnlocking(true)
+    setUnlockError('')
+    try {
+      const res = await requestJson<{ ok: boolean; token: string }>('/api/auth/unlock', {
+        method: 'POST',
+        body: JSON.stringify({ password: passwordInput }),
+      })
+      if (res.token) {
+        localStorage.setItem('orelog_admin_key', res.token)
+        setAdminToken(res.token)
+      }
+      setPasswordInput('')
+      setUnlockModalOpen(false)
+      setNotice('Admin access unlocked for this browser (7 days).')
+      await refresh()
+      window.setTimeout(() => setNotice(''), 6000)
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : 'Invalid admin password.')
+    } finally {
+      setUnlocking(false)
+    }
+  }
+
+  const handleLock = async () => {
+    await requestJson('/api/auth/logout', { method: 'POST' }).catch(() => {})
+    localStorage.removeItem('orelog_admin_key')
+    setAdminToken('')
+    setNotice('Admin access locked.')
+    await refresh()
+    window.setTimeout(() => setNotice(''), 4000)
+  }
 
   const loadAuditLogs = async () => {
     setAuditLoading(true)
     try {
       const res = await requestJson<{ items: typeof auditLogs }>('/api/audit')
       setAuditLogs(res.items || [])
-    } catch {}
-    finally {
+    } catch (err: any) {
+      if (err?.status === 401) {
+        setUnlockModalOpen(true)
+      }
+    } finally {
       setAuditLoading(false)
     }
   }
@@ -308,26 +356,47 @@ function App() {
   }
 
   const handleExport = (scope: 'all' | 'today' | 'date', date?: string) => {
+    if (data?.authProtected && !data?.authUnlocked && !adminToken) {
+      setUnlockModalOpen(true)
+      return
+    }
     const params = new URLSearchParams({ scope })
     if (scope === 'date' && date) params.set('date', date)
+    if (adminToken) params.set('key', adminToken)
     window.open(`/api/export?${params.toString()}`, '_blank')
   }
 
   const handleDelete = async (scope: 'all' | 'today' | 'date', date?: string) => {
+    if (data?.authProtected && !data?.authUnlocked && !adminToken) {
+      setUnlockModalOpen(true)
+      return
+    }
     const label = scope === 'all' ? 'ALL historical earnings data' : scope === 'today' ? "today's collected data" : `data for ${date}`
-    if (!window.confirm(`Are you sure you want to permanently delete ${label}?`)) return
+    let confirmText: string | undefined
+    if (scope === 'all') {
+      const typed = window.prompt('WARNING: This wipes ALL history for this wallet.\nType DELETE ALL to confirm:')
+      if (typed !== 'DELETE ALL') return
+      confirmText = 'DELETE ALL'
+    } else if (!window.confirm(`Are you sure you want to permanently delete ${label}?`)) {
+      return
+    }
     setDeleting(true)
     setError('')
     try {
       await requestJson('/api/data', {
         method: 'DELETE',
         headers: { 'X-Orelog-Confirm': '1' },
-        body: JSON.stringify({ scope, date }),
+        body: JSON.stringify({ scope, date, confirmText }),
       })
       setNotice(`Deleted ${label} successfully.`)
       await refresh()
       window.setTimeout(() => setNotice(''), 6000)
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.status === 401) {
+        localStorage.removeItem('orelog_admin_key')
+        setAdminToken('')
+        setUnlockModalOpen(true)
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete data.')
     } finally {
       setDeleting(false)
@@ -590,7 +659,12 @@ function App() {
       setNotice(noticeMsg)
       await refresh()
       window.setTimeout(() => setNotice(''), 7000)
-    } catch (requestError) {
+    } catch (requestError: any) {
+      if (requestError?.status === 401) {
+        localStorage.removeItem('orelog_admin_key')
+        setAdminToken('')
+        setUnlockModalOpen(true)
+      }
       setError(requestError instanceof Error ? requestError.message : 'Unable to save settings.')
     } finally {
       setSaving(false)
@@ -614,7 +688,12 @@ function App() {
       setNotice(noticeMsg)
       await refresh()
       window.setTimeout(() => setNotice(''), 7000)
-    } catch (requestError) {
+    } catch (requestError: any) {
+      if (requestError?.status === 401) {
+        localStorage.removeItem('orelog_admin_key')
+        setAdminToken('')
+        setUnlockModalOpen(true)
+      }
       setError(requestError instanceof Error ? requestError.message : 'Unable to switch wallet.')
     } finally {
       setSaving(false)
@@ -713,6 +792,17 @@ function App() {
         ) : null}
 
         <div className="topbar-actions">
+          {data?.authProtected && (
+            <button
+              type="button"
+              className="wallet-topbar-pill"
+              onClick={() => (data.authUnlocked ? void handleLock() : setUnlockModalOpen(true))}
+              title={data.authUnlocked ? 'Admin unlocked (click to lock)' : 'Admin locked (click to unlock)'}
+            >
+              <ShieldCheck size={13} />
+              <span>{data.authUnlocked ? 'UNLOCKED' : 'LOCKED'}</span>
+            </button>
+          )}
           <button
             type="button"
             className="wallet-topbar-pill"
@@ -1535,6 +1625,40 @@ function App() {
               <button className="button button-quiet" type="button" onClick={() => setWalletModalOpen(false)}>Close</button>
             </div>
           </div>
+        </section>
+      </div>}
+
+      {unlockModalOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setUnlockModalOpen(false) }}>
+        <section className="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="unlock-modal-title">
+          <div className="dialog-heading">
+            <div>
+              <p className="eyebrow">ADMIN PROTECTION</p>
+              <h2 id="unlock-modal-title">Unlock OreLog Admin</h2>
+            </div>
+            <button className="icon-button" aria-label="Close" onClick={() => setUnlockModalOpen(false)}><X size={18} /></button>
+          </div>
+          <form className="setup-form" onSubmit={handleUnlock}>
+            <p className="setup-copy" style={{ margin: '0 0 8px' }}>
+              Enter your admin password to modify settings, switch wallets, export backups, delete data, or view the security audit log.
+            </p>
+            <label className="field-label" htmlFor="admin-password-input">Admin password</label>
+            <input
+              id="admin-password-input"
+              type="password"
+              autoFocus
+              value={passwordInput}
+              onChange={(event) => setPasswordInput(event.target.value)}
+              placeholder="Enter admin password"
+              required
+            />
+            {unlockError && <p className="form-error">{unlockError}</p>}
+            <div className="dialog-actions">
+              <button className="button button-quiet" type="button" onClick={() => setUnlockModalOpen(false)}>Cancel</button>
+              <button className="button button-primary" type="submit" disabled={unlocking}>
+                <ShieldCheck size={14} /> {unlocking ? 'Unlocking…' : 'Unlock Admin'}
+              </button>
+            </div>
+          </form>
         </section>
       </div>}
     </div>
