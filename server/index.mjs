@@ -100,8 +100,9 @@ class JsonlStore {
       this.memory.days = JSON.parse(await readFile(path.join(dir, 'days.json'), 'utf8'))
     } catch {}
 
-    await this.loadJsonlFromDir(dir, 'snapshots.jsonl', this.memory.snapshots)
-    await this.loadJsonlFromDir(dir, 'worker_snapshots.jsonl', this.memory.workerSnapshots)
+    const minInMemoryAt = Date.now() - retentionMs
+    await this.loadJsonlFromDir(dir, 'snapshots.jsonl', this.memory.snapshots, minInMemoryAt)
+    await this.loadJsonlFromDir(dir, 'worker_snapshots.jsonl', this.memory.workerSnapshots, minInMemoryAt)
 
     // Ensure all monitored days from snapshots exist in memory.days
     if (this.memory.snapshots.length > 0 && this.memory.settings?.timeZone) {
@@ -141,16 +142,53 @@ class JsonlStore {
     }
   }
 
-  async loadJsonlFromDir(dir, filename, array) {
+  async loadJsonlFromDir(dir, filename, array, minTimestamp = 0) {
+    let lastItem = null
     try {
       const stream = createReadStream(path.join(dir, filename))
       const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
       for await (const line of rl) {
-        if (line.trim()) array.push(JSON.parse(line))
+        if (!line.trim()) continue
+        const item = JSON.parse(line)
+        lastItem = item
+        if (!minTimestamp || Date.parse(item.recordedAt) >= minTimestamp) {
+          array.push(item)
+        }
+      }
+      if (array.length === 0 && lastItem) {
+        array.push(lastItem)
       }
     } catch (e) {
       if (e.code !== 'ENOENT') console.error(e)
     }
+  }
+
+  async streamBetweenFromDir(dir, filename, from, to) {
+    let before = null
+    const within = []
+    let after = null
+    try {
+      const stream = createReadStream(path.join(dir, filename))
+      const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+      for await (const line of rl) {
+        if (!line.trim()) continue
+        const item = JSON.parse(line)
+        const at = Date.parse(item.recordedAt)
+        if (at < from) {
+          before = item
+        } else if (at <= to) {
+          within.push(item)
+        } else {
+          after = item
+          rl.close()
+          stream.destroy()
+          break
+        }
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') console.error(e)
+    }
+    return [...(before ? [before] : []), ...within, ...(after ? [after] : [])]
   }
 
   async getSettings() {
@@ -207,6 +245,9 @@ class JsonlStore {
 
   async snapshotsBetween(from, to) {
     const samples = this.memory.snapshots
+    if (samples.length > 0 && from < Date.parse(samples[0].recordedAt)) {
+      return this.streamBetweenFromDir(this.getWalletDir(), 'snapshots.jsonl', from, to)
+    }
     const before = [...samples].reverse().find(e => Date.parse(e.recordedAt) < from)
     const within = samples.filter(e => {
       const at = Date.parse(e.recordedAt)
@@ -224,6 +265,9 @@ class JsonlStore {
 
   async workerSnapshotsBetween(from, to) {
     const samples = this.memory.workerSnapshots
+    if (samples.length > 0 && from < Date.parse(samples[0].recordedAt)) {
+      return this.streamBetweenFromDir(this.getWalletDir(), 'worker_snapshots.jsonl', from, to)
+    }
     const before = [...samples].reverse().find(e => Date.parse(e.recordedAt) < from)
     const within = samples.filter(e => {
       const at = Date.parse(e.recordedAt)
@@ -234,7 +278,12 @@ class JsonlStore {
   }
 
   async saveDays() {
-    await writeFile(path.join(this.getWalletDir(), 'days.json'), JSON.stringify(this.memory.days))
+    const dir = this.getWalletDir()
+    const payload = JSON.stringify(this.memory.days)
+    await writeFile(path.join(dir, 'days.json'), payload)
+    if (this.memory.days.length > 0) {
+      await writeFile(path.join(dir, 'days.backup.json'), payload).catch(() => {})
+    }
   }
 
   async addDaySample(dayKey, amountAtomic, recordedAt, gap) {
@@ -313,19 +362,20 @@ class JsonlStore {
   }
 
   async getExportData(from, to, dayKey, isAll) {
-    let snapshots = this.memory.snapshots
-    let workerSnapshots = this.memory.workerSnapshots
-    let days = this.memory.days
-    if (!isAll && from !== undefined && to !== undefined) {
-      snapshots = snapshots.filter((s) => {
-        const at = Date.parse(s.recordedAt)
-        return at >= from && at <= to
-      })
-      workerSnapshots = workerSnapshots.filter((s) => {
-        const at = Date.parse(s.recordedAt)
-        return at >= from && at <= to
-      })
+    const dir = this.getWalletDir()
+    let snapshots = []
+    let workerSnapshots = []
+    if (isAll) {
+      await this.loadJsonlFromDir(dir, 'snapshots.jsonl', snapshots, 0)
+      await this.loadJsonlFromDir(dir, 'worker_snapshots.jsonl', workerSnapshots, 0)
+    } else if (from !== undefined && to !== undefined) {
+      snapshots = await this.snapshotsBetween(from, to)
+      workerSnapshots = await this.workerSnapshotsBetween(from, to)
+    } else {
+      snapshots = this.memory.snapshots
+      workerSnapshots = this.memory.workerSnapshots
     }
+    let days = this.memory.days
     if (!isAll && dayKey) {
       days = days.filter((d) => d.dayKey === dayKey)
     }
@@ -338,32 +388,15 @@ class JsonlStore {
   }
 
   async pruneOldSnapshots() {
+    // Keep 100% of data on disk forever; only trim the in-memory RAM cache to the last 45 days.
     const cutoff = Date.now() - retentionMs
-    let prunedSnapshots = false
-    let prunedWorkers = false
-
-    if (this.memory.snapshots.length > 0) {
-      const firstAt = Date.parse(this.memory.snapshots[0].recordedAt)
-      if (firstAt < cutoff) {
-        this.memory.snapshots = this.memory.snapshots.filter((s) => Date.parse(s.recordedAt) >= cutoff)
-        prunedSnapshots = true
-      }
+    if (this.memory.snapshots.length > 1 && Date.parse(this.memory.snapshots[0].recordedAt) < cutoff) {
+      const filtered = this.memory.snapshots.filter((s) => Date.parse(s.recordedAt) >= cutoff)
+      this.memory.snapshots = filtered.length ? filtered : [this.memory.snapshots.at(-1)]
     }
-
-    if (this.memory.workerSnapshots.length > 0) {
-      const firstAt = Date.parse(this.memory.workerSnapshots[0].recordedAt)
-      if (firstAt < cutoff) {
-        this.memory.workerSnapshots = this.memory.workerSnapshots.filter((s) => Date.parse(s.recordedAt) >= cutoff)
-        prunedWorkers = true
-      }
-    }
-
-    const dir = this.getWalletDir()
-    if (prunedSnapshots) {
-      await writeFile(path.join(dir, 'snapshots.jsonl'), this.memory.snapshots.map((s) => JSON.stringify(s) + '\n').join(''))
-    }
-    if (prunedWorkers) {
-      await writeFile(path.join(dir, 'worker_snapshots.jsonl'), this.memory.workerSnapshots.map((s) => JSON.stringify(s) + '\n').join(''))
+    if (this.memory.workerSnapshots.length > 1 && Date.parse(this.memory.workerSnapshots[0].recordedAt) < cutoff) {
+      const filtered = this.memory.workerSnapshots.filter((s) => Date.parse(s.recordedAt) >= cutoff)
+      this.memory.workerSnapshots = filtered.length ? filtered : [this.memory.workerSnapshots.at(-1)]
     }
   }
 }
@@ -630,9 +663,7 @@ class PostgresStore {
   }
 
   async pruneOldSnapshots() {
-    const cutoff = new Date(Date.now() - retentionMs)
-    await this.pool.query('DELETE FROM snapshots WHERE recorded_at < $1', [cutoff])
-    await this.pool.query('DELETE FROM worker_snapshots WHERE recorded_at < $1', [cutoff])
+    // Keep all snapshots in PostgreSQL permanently
   }
 }
 
@@ -1186,6 +1217,9 @@ app.get('/api/export', async (request, response) => {
 
 app.delete('/api/data', async (request, response) => {
   try {
+    if (request.headers['x-orelog-confirm'] !== '1') {
+      return response.status(403).json({ error: 'Missing confirmation header' })
+    }
     const { scope, date } = request.body || {}
     const settings = await store.getSettings()
     const tz = settings?.timeZone || 'UTC'

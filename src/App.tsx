@@ -308,6 +308,7 @@ function App() {
     try {
       await requestJson('/api/data', {
         method: 'DELETE',
+        headers: { 'X-Orelog-Confirm': '1' },
         body: JSON.stringify({ scope, date }),
       })
       setNotice(`Deleted ${label} successfully.`)
