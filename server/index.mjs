@@ -2,7 +2,7 @@ import express from 'express'
 import { Pool } from 'pg'
 import JSONbig from 'json-bigint'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { appendFile, copyFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -18,6 +18,58 @@ const app = express()
 app.use(express.json({ limit: '16kb' }))
 import { createReadStream } from 'node:fs'
 import readline from 'node:readline'
+
+const auditLogPath = path.join(path.dirname(dataPath), 'jsonl', 'audit.jsonl')
+const auditPrevPath = path.join(path.dirname(dataPath), 'jsonl', 'audit.prev.jsonl')
+const maxAuditBytes = 2 * 1024 * 1024 // 2 MB cap per file (4 MB max total on disk)
+let auditWriteCount = 0
+
+function clientIpFromRequest(request) {
+  const fwd = request.headers['x-forwarded-for']
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim()
+  }
+  return request.socket?.remoteAddress || request.ip || 'unknown'
+}
+
+async function writeAuditLog(request, status, detail = {}) {
+  try {
+    await mkdir(path.dirname(auditLogPath), { recursive: true })
+    auditWriteCount += 1
+    if (auditWriteCount % 25 === 0) {
+      const info = await stat(auditLogPath).catch(() => null)
+      if (info && info.size >= maxAuditBytes) {
+        await rename(auditLogPath, auditPrevPath).catch(() => {})
+      }
+    }
+    const entry = {
+      at: new Date().toISOString(),
+      method: request.method,
+      path: request.path,
+      status,
+      ip: clientIpFromRequest(request),
+      ua: String(request.headers['user-agent'] || '').slice(0, 120),
+      detail,
+    }
+    await appendFile(auditLogPath, JSON.stringify(entry) + '\n')
+  } catch {}
+}
+
+async function readAuditLogs(limit = 100) {
+  const entries = []
+  try {
+    const stream = createReadStream(auditLogPath)
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+    for await (const line of rl) {
+      if (!line.trim()) continue
+      try {
+        entries.push(JSON.parse(line))
+        if (entries.length > limit) entries.shift()
+      } catch {}
+    }
+  } catch {}
+  return entries.reverse()
+}
 
 class JsonlStore {
   constructor() {
@@ -1177,6 +1229,11 @@ app.put('/api/settings', async (request, response) => {
     }
     state.lastError = null
     await pollPool()
+    await writeAuditLog(request, 200, {
+      action: isSwitch ? 'switch_wallet' : 'update_settings',
+      address: `${address.slice(0, 8)}...${address.slice(-6)}`,
+      timeZone,
+    })
     response.json({ ok: true, reset, isSwitch, savedWallets: store.getSavedWallets ? store.getSavedWallets() : [] })
   } catch (error) {
     response.status(500).json({ error: error.message || 'Unable to save settings' })
@@ -1206,6 +1263,7 @@ app.get('/api/export', async (request, response) => {
     }
 
     const exportData = await store.getExportData(from, to, dayKey, isAll)
+    await writeAuditLog(request, 200, { action: 'export', scope, date })
     const filename = `orelog-${scope}${date ? `-${date}` : ''}-${Date.now()}.json`
     response.setHeader('Content-Disposition', `attachment; filename="${filename}"`)
     response.setHeader('Content-Type', 'application/json')
@@ -1215,9 +1273,23 @@ app.get('/api/export', async (request, response) => {
   }
 })
 
+app.get('/api/audit', async (_request, response) => {
+  try {
+    const items = await readAuditLogs(100)
+    response.json({ items })
+  } catch (error) {
+    response.status(500).json({ error: error.message || 'Unable to load audit log' })
+  }
+})
+
 app.delete('/api/data', async (request, response) => {
   try {
     if (request.headers['x-orelog-confirm'] !== '1') {
+      await writeAuditLog(request, 403, {
+        action: 'blocked_delete',
+        reason: 'missing_confirmation_header',
+        scope: request.body?.scope || null,
+      })
       return response.status(403).json({ error: 'Missing confirmation header' })
     }
     const { scope, date } = request.body || {}
@@ -1240,10 +1312,23 @@ app.delete('/api/data', async (request, response) => {
     }
 
     await store.deleteData(from, to, dayKey, isAll)
+    await writeAuditLog(request, 200, { action: 'delete_data', scope, date: date || null })
     response.json({ ok: true, scope, date })
   } catch (error) {
     response.status(500).json({ error: error.message || 'Delete failed' })
   }
+})
+
+app.use((err, request, response, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    void writeAuditLog(request, 413, { action: 'payload_too_large' })
+    return response.status(413).json({ error: 'Payload too large' })
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    void writeAuditLog(request, 400, { action: 'invalid_json' })
+    return response.status(400).json({ error: 'Invalid JSON payload' })
+  }
+  return next(err)
 })
 
 if (pool) {

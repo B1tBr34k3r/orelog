@@ -279,12 +279,25 @@ function App() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [clock, setClock] = useState(appStartedAt)
-  const [dialogTab, setDialogTab] = useState<'settings' | 'data'>('settings')
+  const [dialogTab, setDialogTab] = useState<'settings' | 'data' | 'audit'>('settings')
+  const [auditLogs, setAuditLogs] = useState<Array<{ at: string; method: string; path: string; status: number; ip: string; ua: string; detail: Record<string, unknown> }>>([])
+  const [auditLoading, setAuditLoading] = useState(false)
   const [exportScope, setExportScope] = useState<'all' | 'today' | 'date'>('today')
   const [exportDateInput, setExportDateInput] = useState(() => new Date().toISOString().slice(0, 10))
   const [deleteScope, setDeleteScope] = useState<'today' | 'date' | 'all'>('today')
   const [deleteDateInput, setDeleteDateInput] = useState(() => new Date().toISOString().slice(0, 10))
   const [deleting, setDeleting] = useState(false)
+
+  const loadAuditLogs = async () => {
+    setAuditLoading(true)
+    try {
+      const res = await requestJson<{ items: typeof auditLogs }>('/api/audit')
+      setAuditLogs(res.items || [])
+    } catch {}
+    finally {
+      setAuditLoading(false)
+    }
+  }
 
   const cycleFiatPref = () => {
     setFiatPref((current) => {
@@ -1301,7 +1314,7 @@ function App() {
           <div className="dialog-heading">
             <div>
               <p className="eyebrow">DASHBOARD & DATA</p>
-              <h2 id="settings-title">{dialogTab === 'settings' ? 'Miner settings' : 'Data management'}</h2>
+              <h2 id="settings-title">{dialogTab === 'settings' ? 'Miner settings' : dialogTab === 'data' ? 'Data management' : 'Security audit log'}</h2>
             </div>
             <button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={18} /></button>
           </div>
@@ -1309,6 +1322,7 @@ function App() {
           <div className="dialog-tabs">
             <button type="button" className={`tab-button ${dialogTab === 'settings' ? 'active' : ''}`} onClick={() => setDialogTab('settings')}>Configuration</button>
             <button type="button" className={`tab-button ${dialogTab === 'data' ? 'active' : ''}`} onClick={() => setDialogTab('data')}>Backup & Delete</button>
+            <button type="button" className={`tab-button ${dialogTab === 'audit' ? 'active' : ''}`} onClick={() => { setDialogTab('audit'); void loadAuditLogs() }}>Audit Log</button>
           </div>
 
           {dialogTab === 'settings' ? (
@@ -1365,7 +1379,7 @@ function App() {
                 <button className="button button-primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
               </div>
             </form>
-          ) : (
+          ) : dialogTab === 'data' ? (
             <div className="data-mgmt-section">
               <div className="data-mgmt-card">
                 <h3><Download size={15} /> Save / Export Data (JSON)</h3>
@@ -1404,6 +1418,39 @@ function App() {
               </div>
 
               {error && <p className="form-error">{error}</p>}
+              <div className="dialog-actions">
+                <button className="button button-quiet" type="button" onClick={() => setSettingsOpen(false)}>Close</button>
+              </div>
+            </div>
+          ) : (
+            <div className="data-mgmt-section">
+              <div className="data-mgmt-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <h3 style={{ margin: 0 }}><ShieldCheck size={15} /> Recent Security &amp; Mutation Events</h3>
+                  <button type="button" className="icon-action-button" onClick={() => void loadAuditLogs()} title="Refresh audit log">
+                    <RefreshCw size={13} className={auditLoading ? 'spin' : ''} />
+                  </button>
+                </div>
+                <p>Logs settings changes, exports, deletes, and blocked requests (capped at 4 MB on disk, zero RAM).</p>
+                <div className="audit-log-list">
+                  {auditLogs.map((entry, idx) => (
+                    <div key={`${entry.at}-${idx}`} className={`audit-log-item ${entry.status >= 400 ? 'audit-warn' : ''}`}>
+                      <div className="audit-log-top">
+                        <span className={`audit-status s-${Math.floor(entry.status / 100)}xx`}>{entry.status}</span>
+                        <strong>{entry.method} {entry.path}</strong>
+                        <span className="audit-ip">{entry.ip}</span>
+                      </div>
+                      <div className="audit-log-meta">
+                        <span>{formatWithdrawalDate(entry.at, timeZone)}</span>
+                        <span>{String(entry.detail?.action || '')}{entry.detail?.scope ? ` (${String(entry.detail.scope)})` : ''}</span>
+                      </div>
+                    </div>
+                  ))}
+                  {!auditLoading && auditLogs.length === 0 && (
+                    <div className="table-empty">No audit events recorded yet.</div>
+                  )}
+                </div>
+              </div>
               <div className="dialog-actions">
                 <button className="button button-quiet" type="button" onClick={() => setSettingsOpen(false)}>Close</button>
               </div>
